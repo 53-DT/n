@@ -97,7 +97,7 @@ fn info(be:&Arc<dyn Backend>,p:&str)->R<(u64,u64,u64,Vec<Value>)>{
     if cues==0 && st.size>1024*1024 {
         let tail_len=st.size.min(64*1024*1024);
         let tail_start=st.size-tail_len;
-        let tail=read_at(be,p,tail_start,tail_len)?;
+        let tail=read_at(be,p,st.size,tail_start,tail_len)?;
         let mut at=0usize;
         while at+8<tail.len() {
             if let Some(h)=head(&tail,at) {
