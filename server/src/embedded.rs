@@ -186,8 +186,8 @@ fn block_at(be:&Arc<dyn Backend>,p:&str,cue:Cue,track:u64,scale:f64)->R<Option<S
     let mut block=match parsed {Some(x)=>x,None=>return Ok(None)};
     let k=scale/1_000_000.0;
     let ticks=cluster_ts.map(|ts|ts as i64 + block.start_ms).unwrap_or(cue.time as i64);
-    block.start_ms=(ticks as f64*k*1000.0) as i64;
-    if let Some(d)=duration {block.duration_ms=Some((d as f64*k*1000.0) as i64);}
+    block.start_ms=(ticks as f64*k) as i64;
+    if let Some(d)=duration {block.duration_ms=Some((d as f64*k) as i64);}
     Ok(Some(block))
 }
 pub fn tracks(be:&Arc<dyn Backend>,p:&str)->R<Value>{
@@ -202,7 +202,7 @@ pub fn subs(be:&Arc<dyn Backend>,p:&str,track:u64,from:f64)->R<Vec<u8>>{
     let mut out=String::new();
     // Like the original app, prioritize cues at/after the playback position,
     // then walk backwards through earlier cues for currently-active subtitles.
-    let threshold=((from.max(0.0)-10.0).max(0.0)*1_000_000.0/scale as f64) as u64;
+    let threshold=(((from.max(0.0)-10.0).max(0.0)*1000.0)/(scale as f64/1_000_000.0)) as u64;
     let mut ordered:Vec<Cue>=list.iter().filter(|c|c.time>=threshold).cloned().collect();
     let mut earlier:Vec<Cue>=list.iter().filter(|c|c.time<threshold).cloned().collect();
     earlier.reverse(); ordered.extend(earlier);
