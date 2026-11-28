@@ -1,0 +1,29 @@
+name: Build IPK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: armv7-unknown-linux-musleabi
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+      - name: Build Rust server (static ARMv7)
+        working-directory: server
+        run: cross build --release --target armv7-unknown-linux-musleabi
+      - name: Build UI and package IPK
+        run: |
+          npm install
+          node tools/build.js
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netfiles-ipk
+          path: "*.ipk"
