@@ -4,6 +4,7 @@ use crate::backends;
 use crate::http::*;
 use crate::jobs::{Getter, Jobs, Spec};
 use crate::subs;
+use crate::embedded;
 use crate::util::*;
 use crate::wol;
 use serde_json::{json, Value};
@@ -486,8 +487,20 @@ impl App {
             }
             ("GET", "/api/arp") => Ok(json_resp(200, json!({ "mac": wol::arp(qs("host")) }))),
             // Not ported yet: report "nothing" so the UI simply hides these features.
-            ("GET", "/api/media/tracks") => Ok(json_resp(200, json!({ "tracks": [] }))),
-            ("GET", "/api/media/subs") => Err(err("EINVAL", "Embedded subtitles are not available in this build")),
+            ("GET", "/api/media/tracks") => {
+                let be = self.backend(qs("c"))?;
+                embedded::tracks(&be, qs("p")).map(|v| json_resp(200, v))
+            }
+            ("GET", "/api/media/subs") => {
+                let be = self.backend(qs("c"))?;
+                let track = qs("track").parse::<u64>().map_err(|_| err("EBADREQ", "Invalid subtitle track"))?;
+                let from = qs("from").parse::<f64>().unwrap_or(0.0);
+                embedded::subs(&be, qs("p"), track, from).map(|v| Response {
+                    status: 200,
+                    headers: base_headers("application/x-ndjson; charset=utf-8"),
+                    body: Body::Bytes(v),
+                })
+            },
             ("GET", "/api/discover") => Ok(json_resp(200, json!({ "hosts": crate::discover::discover(), "dlna": [] }))),
             ("GET", "/api/cloud") => Ok(json_resp(200, json!({ "google": false, "onedrive": false, "dropbox": false }))),
             ("GET", "/api/updated") => Ok(json_resp(200, json!({ "configs": [] }))),
