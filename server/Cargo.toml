@@ -1,0 +1,27 @@
+[package]
+name = "netfiles-server"
+version = "0.4.0"
+edition = "2021"
+description = "Netfiles backend for LG webOS TVs (Rust rewrite of the Node.js service)"
+license = "MIT"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.10", default-features = false, features = ["tls"] }
+sha2 = "0.10"
+hmac = "0.12"
+md-5 = "0.10"
+base64 = "0.22"
+percent-encoding = "2"
+url = "2"
+roxmltree = "0.20"
+aes = "0.8"
+cmac = "0.7"
+md4 = "0.10"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

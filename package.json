@@ -1,0 +1,14 @@
+{
+  "name": "netfiles-webos-rs",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Network file manager for LG webOS TVs with a Rust backend",
+  "license": "MIT",
+  "scripts": { "build": "node tools/build.js" },
+  "devDependencies": {
+    "@webos-tools/cli": "3.2.6",
+    "esbuild": "0.25.10",
+    "qrcode-generator": "2.0.4",
+    "vazirmatn": "33.0.3"
+  }
+}

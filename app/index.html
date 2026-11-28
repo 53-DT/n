@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=1920, height=1080">
+<title>Netfiles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <div class="brand">
+      <img src="icon.png" alt="">
+      <div>
+        <div class="brand-name" data-t="appName"></div>
+        <div class="brand-sub" data-t="appSub"></div>
+      </div>
+    </div>
+    <div id="side-list"></div>
+  </aside>
+  <main id="main">
+    <header id="top">
+      <div id="crumbs"></div>
+      <div id="tools"></div>
+    </header>
+    <div id="banner" hidden></div>
+    <section id="content"></section>
+    <footer id="hints"></footer>
+  </main>
+</div>
+<div id="layers"></div>
+<div id="toast" hidden></div>
+<script>
+(function () {
+  function show(t) {
+    var d = document.createElement('div');
+    d.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:99999;background:#5a0f0f;color:#fff;font:22px monospace;padding:14px 20px;white-space:pre-wrap';
+    d.textContent = t;
+    (document.body || document.documentElement).appendChild(d);
+  }
+  window.onerror = function (m, u, l, c) { show('JS error: ' + m + ' (' + String(u || '').split('/').pop() + ':' + l + ':' + c + ')'); };
+  window.addEventListener('unhandledrejection', function (e) { show('Promise error: ' + (e && e.reason && (e.reason.stack || e.reason.message) || e.reason)); });
+})();
+</script>
+<script src="app.js"></script>
+</body>
+</html>
