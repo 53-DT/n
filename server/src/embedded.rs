@@ -128,23 +128,54 @@ fn cue_list(be:&Arc<dyn Backend>,p:&str,pos:u64,segment_start:u64,track:u64)->R<
     if out.is_empty(){return Err(err("ENOINDEX","No indexed subtitle blocks found for this track"));}
     Ok(out)
 }
-fn block_at(be:&Arc<dyn Backend>,p:&str,cluster:u64,rel:u64,track:u64,scale:f64)->R<Option<Value>>{
-    let b=read_at(be,p,cluster+rel,256*1024)?;
-    let h=head(&b,0).ok_or_else(||err("EINVAL","Invalid subtitle block"))?;
-    let mut block=None; let mut dur=None;
-    if h.id==0xa3 {block=Some(h);} else if h.id==0xa0 {
-        children(&b,h.data,h.end,|x|{if x.id==0xa1{block=Some(x);} if x.id==0x9b{dur=Some(uint(&b,x));}});
+fn extract_block(b:&[u8], off:usize, track:u64)->Option<String>{
+    let h=head(b,off)?;
+    let block=if h.id==0xa3 {Some(h)} else if h.id==0xa0 {
+        let mut found=None;
+        children(b,h.data,h.end,|x|if x.id==0xa1{found=Some(x)});
+        found
+    } else {None}?;
+    let d=block.data as usize;
+    let (tn,tl)=vint(b,d,false)?;
+    if tn!=track || d+tl+3>block.end as usize{return None;}
+    let flags=b[d+tl+2];
+    if flags&6!=0{return None;}
+    Some(String::from_utf8_lossy(&b[d+tl+3..block.end as usize]).to_string())
+}
+
+fn block_at(be:&Arc<dyn Backend>,p:&str,cluster:u64,rel:u64,track:u64,_scale:f64)->R<Option<Value>>{
+    // CueRelativePosition is optional and muxers differ in whether the
+    // relative offset is measured from the Cluster element or its payload.
+    // Try both interpretations, but validate the block's track number.
+    if rel>0 {
+        let direct=read_at(be,p,cluster.saturating_add(rel),256*1024)?;
+        if let Some(raw)=extract_block(&direct,0,track) {
+            return Ok(Some(json!({"raw":raw})));
+        }
+        let prefix=read_at(be,p,cluster,16)?;
+        if let Some(ch)=head(&prefix,0) {
+            let payload=read_at(be,p,cluster.saturating_add(ch.hdr).saturating_add(rel),256*1024)?;
+            if let Some(raw)=extract_block(&payload,0,track) {
+                return Ok(Some(json!({"raw":raw})));
+            }
+        }
     }
-    let x=match block{Some(x)=>x,None=>return Ok(None)};
-    let d=x.data as usize; let (tn,tl)=match vint(&b,d,false){Some(v)=>v,None=>return Ok(None)};
-    if tn!=track || d+tl+3>x.end as usize{return Ok(None);}
-    let relts=i16::from_be_bytes([b[d+tl],b[d+tl+1]]) as i64;
-    let flags=b[d+tl+2]; if flags&6!=0{return Ok(None);}
-    let data=&b[d+tl+3..x.end as usize];
-    let mut c=cluster; let _= &mut c;
-    let _=relts; let _=flags; let _=dur; let _=scale;
-    let raw=String::from_utf8_lossy(data).to_string();
-    Ok(Some(json!({"raw":raw})))
+
+    // If CueRelativePosition is absent (the normal case for many muxers),
+    // locate the first subtitle block for this track by walking the Cluster.
+    // A bounded read avoids loading the whole media file.
+    let b=read_at(be,p,cluster,16*1024*1024)?;
+    let ch=head(&b,0).ok_or_else(||err("EINVAL","Invalid Matroska cluster"))?;
+    if ch.id!=CLUSTER{return Err(err("EINVAL","Invalid Matroska cluster"));}
+    let mut found=None;
+    children(&b,ch.data,ch.end,|x|{
+        if found.is_none() {
+            if let Some(raw)=extract_block(&b,x.data.saturating_sub(x.hdr) as usize,track) {
+                found=Some(raw);
+            }
+        }
+    });
+    Ok(found.map(|raw|json!({"raw":raw})))
 }
 pub fn tracks(be:&Arc<dyn Backend>,p:&str)->R<Value>{
     let (_,_,_,t)=info(be,p)?; Ok(json!({"tracks":t}))
