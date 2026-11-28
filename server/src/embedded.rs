@@ -206,8 +206,16 @@ pub fn subs(be:&Arc<dyn Backend>,p:&str,track:u64,from:f64)->R<Vec<u8>>{
     let mut ordered:Vec<Cue>=list.iter().filter(|c|c.time>=threshold).cloned().collect();
     let mut earlier:Vec<Cue>=list.iter().filter(|c|c.time<threshold).cloned().collect();
     earlier.reverse(); ordered.extend(earlier);
+    let mut bad_cues=0usize;
     for cue in ordered {
-        let block=match block_at(be,p,cue,track,scale as f64)? {Some(b)=>b,None=>continue};
+        // A Matroska Cues index can contain stale or malformed positions.
+        // The reference implementation isolates each indexed read: one bad
+        // Cue must not abort the entire subtitle stream.
+        let block=match block_at(be,p,cue,track,scale as f64) {
+            Ok(Some(b))=>b,
+            Ok(None)=>continue,
+            Err(_)=>{bad_cues+=1;continue;}
+        };
         let start_ms=block.start_ms;
         if start_ms as f64/1000.0 < from-10.0 {continue;}
         let mut txt=block.raw;
