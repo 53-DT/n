@@ -8,6 +8,7 @@ use std::sync::Arc;
 const EBML: u64 = 0x1a45dfa3;
 const SEGMENT: u64 = 0x18538067;
 const TRACKS: u64 = 0x1654ae6b;
+const TRACK_ENTRY: u64 = 0xae;
 const CLUSTER: u64 = 0x1f43b675;
 const CUES: u64 = 0x1c53bb6b;
 
