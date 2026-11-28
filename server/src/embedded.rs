@@ -128,54 +128,54 @@ fn cue_list(be:&Arc<dyn Backend>,p:&str,pos:u64,segment_start:u64,track:u64)->R<
     if out.is_empty(){return Err(err("ENOINDEX","No indexed subtitle blocks found for this track"));}
     Ok(out)
 }
-fn extract_block(b:&[u8], off:usize, track:u64)->Option<String>{
-    let h=head(b,off)?;
-    let block=if h.id==0xa3 {Some(h)} else if h.id==0xa0 {
-        let mut found=None;
-        children(b,h.data,h.end,|x|if x.id==0xa1{found=Some(x)});
-        found
-    } else {None}?;
-    let d=block.data as usize;
+#[derive(Clone)]
+struct SubtitleBlock { raw:String, rel_ms:i64, duration_ms:Option<i64> }
+
+fn parse_block_payload(b:&[u8], h:H, track:u64, duration:Option<u64>)->Option<SubtitleBlock>{
+    let d=h.data as usize;
     let (tn,tl)=vint(b,d,false)?;
-    if tn!=track || d+tl+3>block.end as usize{return None;}
+    if tn!=track || d+tl+3>h.end as usize{return None;}
+    let tc=i16::from_be_bytes([b[d+tl],b[d+tl+1]]) as i64;
     let flags=b[d+tl+2];
+    // Laced subtitle text blocks are not valid for the formats handled here.
     if flags&6!=0{return None;}
-    Some(String::from_utf8_lossy(&b[d+tl+3..block.end as usize]).to_string())
+    let raw=String::from_utf8_lossy(&b[d+tl+3..h.end as usize]).to_string();
+    Some(SubtitleBlock{raw,rel_ms:tc,duration_ms:duration.map(|v|v as i64)})
 }
-
-fn block_at(be:&Arc<dyn Backend>,p:&str,cluster:u64,rel:u64,track:u64,_scale:f64)->R<Option<Value>>{
-    // CueRelativePosition is optional and muxers differ in whether the
-    // relative offset is measured from the Cluster element or its payload.
-    // Try both interpretations, but validate the block's track number.
-    if rel>0 {
-        let direct=read_at(be,p,cluster.saturating_add(rel),256*1024)?;
-        if let Some(raw)=extract_block(&direct,0,track) {
-            return Ok(Some(json!({"raw":raw})));
-        }
-        let prefix=read_at(be,p,cluster,16)?;
-        if let Some(ch)=head(&prefix,0) {
-            let payload=read_at(be,p,cluster.saturating_add(ch.hdr).saturating_add(rel),256*1024)?;
-            if let Some(raw)=extract_block(&payload,0,track) {
-                return Ok(Some(json!({"raw":raw})));
-            }
-        }
-    }
-
-    // If CueRelativePosition is absent (the normal case for many muxers),
-    // locate the first subtitle block for this track by walking the Cluster.
-    // A bounded read avoids loading the whole media file.
-    let b=read_at(be,p,cluster,16*1024*1024)?;
-    let ch=head(&b,0).ok_or_else(||err("EINVAL","Invalid Matroska cluster"))?;
-    if ch.id!=CLUSTER{return Err(err("EINVAL","Invalid Matroska cluster"));}
-    let mut found=None;
-    children(&b,ch.data,ch.end,|x|{
-        if found.is_none() {
-            if let Some(raw)=extract_block(&b,x.data.saturating_sub(x.hdr) as usize,track) {
-                found=Some(raw);
-            }
+fn blocks_in_cluster(b:&[u8], track:u64)->Vec<SubtitleBlock>{
+    let mut out=Vec::new();
+    let ch=match head(b,0){Some(h) if h.id==CLUSTER=>h,_=>return out};
+    let mut cluster_ts=0u64;
+    let mut elems=Vec::new();
+    children(b,ch.data,ch.end,|x|{
+        if x.id==0xe7{cluster_ts=uint(b,x);}
+        else if x.id==0xa3 {if let Some(block)=parse_block_payload(b,x,track,None){elems.push(block);}}
+        else if x.id==0xa0 {
+            let mut block=None;let mut duration=None;
+            children(b,x.data,x.end,|y|{
+                if y.id==0xa1{block=Some(y);}
+                else if y.id==0x9b{duration=Some(uint(b,y));}
+            });
+            if let Some(h)=block{if let Some(block)=parse_block_payload(b,h,track,duration){elems.push(block);}}
         }
     });
-    Ok(found.map(|raw|json!({"raw":raw})))
+    // Caller will add the Cluster timestamp and convert using the track time scale.
+    for block in elems {
+        out.push(SubtitleBlock{raw:block.raw,rel_ms:cluster_ts as i64 + block.rel_ms,duration_ms:block.duration_ms});
+    }
+    out
+}
+fn block_at(be:&Arc<dyn Backend>,p:&str,cluster:u64,_rel:u64,track:u64,scale:f64)->R<Vec<SubtitleBlock>>{
+    // Read and parse all blocks in the indexed Cluster, not merely one cue block.
+    // Some files index clusters containing many subtitle events.
+    let b=read_at(be,p,cluster,16*1024*1024)?;
+    let mut blocks=blocks_in_cluster(&b,track);
+    // Convert EBML ticks to milliseconds; rel_ms currently stores ticks.
+    for block in blocks.iter_mut(){
+        block.rel_ms=(block.rel_ms as f64*scale/1000.0) as i64;
+        if let Some(d)=block.duration_ms {block.duration_ms=Some((d as f64*scale/1000.0) as i64);}
+    }
+    Ok(blocks)
 }
 pub fn tracks(be:&Arc<dyn Backend>,p:&str)->R<Value>{
     let (_,_,_,t)=info(be,p)?; Ok(json!({"tracks":t}))
