@@ -202,7 +202,7 @@ pub fn subs(be:&Arc<dyn Backend>,p:&str,track:u64,from:f64)->R<Vec<u8>>{
     let mut earlier:Vec<Cue>=list.iter().filter(|c|c.time<threshold).cloned().collect();
     earlier.reverse(); ordered.extend(earlier);
     for cue in ordered {
-        let block=match block_at(be,p,cue,track,scale)? {Some(b)=>b,None=>continue};
+        let block=match block_at(be,p,cue,track,scale as f64)? {Some(b)=>b,None=>continue};
         let start_ms=block.start_ms;
         if start_ms as f64/1000.0 < from-10.0 {continue;}
         let mut txt=block.raw;
