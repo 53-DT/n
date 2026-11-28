@@ -38,16 +38,19 @@ fn children<F:FnMut(H)>(b:&[u8], start:u64,end:u64, mut f:F) {
     let mut p=start as usize; let z=(end as usize).min(b.len());
     while p<z { let h=match head(b,p){Some(x)=>x,None=>break}; if h.end==u64::MAX || h.end as usize>z || h.end<=p as u64 {break;} f(h); p=h.end as usize; }
 }
-fn read_at(be:&Arc<dyn Backend>,p:&str,pos:u64,len:u64)->R<Vec<u8>>{
-    let mut r=be.read(p,pos,Some(pos.saturating_add(len).saturating_sub(1)))?;
-    let mut v=Vec::with_capacity(len.min(1024*1024) as usize);
+fn read_at(be:&Arc<dyn Backend>,p:&str,file_size:u64,pos:u64,len:u64)->R<Vec<u8>>{
+    if pos>=file_size { return Ok(Vec::new()); }
+    let actual=len.min(file_size-pos);
+    if actual==0 { return Ok(Vec::new()); }
+    let mut r=be.read(p,pos,Some(pos.saturating_add(actual).saturating_sub(1)))?;
+    let mut v=Vec::with_capacity(actual.min(1024*1024) as usize);
     r.read_to_end(&mut v).map_err(|e|err("EIO",e.to_string()))?;
     Ok(v)
 }
 fn info(be:&Arc<dyn Backend>,p:&str)->R<(u64,u64,u64,Vec<Value>)>{
     let st=be.stat(p)?;
     if st.is_directory{return Err(err("EINVAL","Is a folder"));}
-    let b=read_at(be,p,0,st.size.min(1024*1024))?;
+    let b=read_at(be,p,st.size,0,st.size.min(1024*1024))?;
     let e=head(&b,0).ok_or_else(||err("EINVAL","Not a Matroska file"))?;
     if e.id!=EBML{return Err(err("EINVAL","Not a Matroska file"));}
     let seg=head(&b,e.end as usize).ok_or_else(||err("EINVAL","Invalid Matroska segment"))?;
@@ -111,7 +114,8 @@ struct Cue { time:u64, cluster:u64, rel:u64, duration:Option<u64> }
 
 fn cue_list(be:&Arc<dyn Backend>,p:&str,pos:u64,segment_start:u64,track:u64)->R<Vec<Cue>>{
     if pos==0{return Err(err("ENOINDEX","This file has no subtitle index"));}
-    let b=read_at(be,p,pos,64*1024*1024)?;
+    let file_size=be.stat(p)?.size;
+    let b=read_at(be,p,file_size,pos,64*1024*1024)?;
     let h=head(&b,0).ok_or_else(||err("EINVAL","Invalid Matroska cue index"))?;
     if h.id!=CUES{return Err(err("EINVAL","Invalid Matroska cue index"));}
     let mut out=Vec::new();
@@ -159,13 +163,14 @@ fn parse_block_payload(b:&[u8], h:H, track:u64, duration:Option<u64>)->Option<Su
 // Mirror the original app's indexed extraction: CueRelativePosition points
 // directly to the indexed Block/SimpleBlock within Cluster data.
 fn block_at(be:&Arc<dyn Backend>,p:&str,cue:Cue,track:u64,scale:f64)->R<Option<SubtitleBlock>>{
-    let cluster_header=read_at(be,p,cue.cluster,64*1024)?;
+    let file_size=be.stat(p)?.size;
+    let cluster_header=read_at(be,p,file_size,cue.cluster,64*1024)?;
     let ch=head(&cluster_header,0).ok_or_else(||err("EINVAL","Invalid Matroska Cluster"))?;
     if ch.id!=CLUSTER{return Err(err("EINVAL","Cue does not point to a Cluster"));}
     let mut cluster_ts=None;
     children(&cluster_header,ch.data,ch.end,|x|if x.id==0xe7{cluster_ts=Some(uint(&cluster_header,x));});
     let block_pos=ch.data.saturating_add(cue.rel);
-    let block_data=read_at(be,p,block_pos,1024*1024)?;
+    let block_data=read_at(be,p,file_size,block_pos,1024*1024)?;
     let bh=head(&block_data,0).ok_or_else(||err("EINVAL","Invalid indexed subtitle block"))?;
     let mut parsed=None;
     let mut duration=cue.duration;
