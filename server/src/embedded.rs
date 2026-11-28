@@ -172,8 +172,8 @@ fn block_at(be:&Arc<dyn Backend>,p:&str,cluster:u64,_rel:u64,track:u64,scale:f64
     let mut blocks=blocks_in_cluster(&b,track);
     // Convert EBML ticks to milliseconds; rel_ms currently stores ticks.
     for block in blocks.iter_mut(){
-        block.rel_ms=(block.rel_ms as f64*scale/1000.0) as i64;
-        if let Some(d)=block.duration_ms {block.duration_ms=Some((d as f64*scale/1000.0) as i64);}
+        block.rel_ms=(block.rel_ms as f64*scale*1000.0) as i64;
+        if let Some(d)=block.duration_ms {block.duration_ms=Some((d as f64*scale*1000.0) as i64);}
     }
     Ok(blocks)
 }
@@ -186,25 +186,23 @@ pub fn subs(be:&Arc<dyn Backend>,p:&str,track:u64,from:f64)->R<Vec<u8>>{
     let codec=tr["codec"].as_str().unwrap_or("");
     if !codec.starts_with("S_TEXT/"){return Err(err("EINVAL",format!("Unsupported subtitle format {}",codec)));}
     let list=cue_list(be,p,cues,segment_start,track)?;
-    let mut out=String::new(); let factor=scale as f64/1_000_000.0;
-    for (time,cluster,rel) in list {
-        let cl=read_at(be,p,cluster,128)?;
-        let ch=head(&cl,0).ok_or_else(||err("EINVAL","Invalid cluster"))?;
-        let mut ts=0u64;
-        children(&cl,ch.data,ch.end,|x|if x.id==0xe7{ts=uint(&cl,x)});
-        let raw=block_at(be,p,cluster,rel,track,factor)?;
-        if let Some(v)=raw {
-            let mut txt=v["raw"].as_str().unwrap_or("").to_string();
+    let factor=scale as f64/1_000_000.0; // seconds per EBML tick
+    let mut seen=std::collections::HashSet::new();
+    let mut out=String::new();
+    for (_cue_time,cluster,_rel) in list {
+        if !seen.insert(cluster){continue;}
+        for block in block_at(be,p,cluster,0,track,factor)? {
+            let start_ms=block.rel_ms;
+            if start_ms as f64/1000.0 < from-10.0 {continue;}
+            let mut txt=block.raw;
             if codec.contains("ASS")||codec.contains("SSA"){
                 let parts:Vec<&str>=txt.splitn(9,',').collect(); if parts.len()==9{txt=parts[8].to_string();}
                 txt=txt.replace("\\N","\n").replace("\\n","\n").replace("\\h"," ").replace('{',"").replace('}',"");
             }
             let txt=txt.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
             if txt.trim().is_empty(){continue;}
-            let start=time as f64*factor;
-            if start+from < 0.0 {continue;}
-            let end=start+4.0;
-            out.push_str(&format!("{{\"s\":{},\"e\":{},\"text\":{}}}\n",(start*1000.0) as i64,(end*1000.0) as i64,json!(txt)));
+            let end_ms=start_ms+block.duration_ms.unwrap_or(4000).max(1);
+            out.push_str(&format!("{{\"s\":{},\"e\":{},\"text\":{}}}\n",start_ms,end_ms,json!(txt)));
         }
     }
     out.push_str("{\"done\":true}\n");
