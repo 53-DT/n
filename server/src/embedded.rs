@@ -1,5 +1,5 @@
 //! Random-access Matroska subtitle reader. Supports indexed text subtitle tracks.
-use crate::backend::{Backend, read_file};
+use crate::backend::Backend;
 use crate::util::{err, R};
 use serde_json::{json, Value};
 use std::io::Read;
@@ -8,10 +8,8 @@ use std::sync::Arc;
 const EBML: u64 = 0x1a45dfa3;
 const SEGMENT: u64 = 0x18538067;
 const TRACKS: u64 = 0x1654ae6b;
-const TRACK_ENTRY: u64 = 0xae;
 const CLUSTER: u64 = 0x1f43b675;
 const CUES: u64 = 0x1c53bb6b;
-const fn _unused() {}
 
 #[derive(Clone, Copy)]
 struct H { id:u64, data:u64, end:u64, size:u64, hdr:u64 }
@@ -45,7 +43,7 @@ fn read_at(be:&Arc<dyn Backend>,p:&str,pos:u64,len:u64)->R<Vec<u8>>{
     r.read_to_end(&mut v).map_err(|e|err("EIO",e.to_string()))?;
     Ok(v)
 }
-fn info(be:&Arc<dyn Backend>,p:&str)->R<(u64,u64,Vec<Value>)>{
+fn info(be:&Arc<dyn Backend>,p:&str)->R<(u64,u64,u64,Vec<Value>)>{
     let st=be.stat(p)?;
     if st.is_directory{return Err(err("EINVAL","Is a folder"));}
     let b=read_at(be,p,0,st.size.min(1024*1024))?;
@@ -53,7 +51,7 @@ fn info(be:&Arc<dyn Backend>,p:&str)->R<(u64,u64,Vec<Value>)>{
     if e.id!=EBML{return Err(err("EINVAL","Not a Matroska file"));}
     let seg=head(&b,e.end as usize).ok_or_else(||err("EINVAL","Invalid Matroska segment"))?;
     if seg.id!=SEGMENT{return Err(err("EINVAL","Not a Matroska file"));}
-    let mut tracks=Vec::new(); let mut cues=0u64; let mut scale=1_000_000u64;
+    let mut tracks=Vec::new(); let mut cues=0u64; let scale=1_000_000u64;
     let mut pos=seg.data;
     while pos+16 < b.len() as u64 {
         let h=match head(&b,pos as usize){Some(x)=>x,None=>break};
@@ -73,9 +71,9 @@ fn info(be:&Arc<dyn Backend>,p:&str)->R<(u64,u64,Vec<Value>)>{
         pos=h.end;
     }
     if tracks.is_empty(){return Err(err("EINVAL","No Matroska tracks found"));}
-    Ok((cues,scale,tracks))
+    Ok((cues,seg.data,scale,tracks))
 }
-fn cue_list(be:&Arc<dyn Backend>,p:&str,pos:u64,track:u64)->R<Vec<(u64,u64,u64)>>{
+fn cue_list(be:&Arc<dyn Backend>,p:&str,pos:u64,segment_start:u64,track:u64)->R<Vec<(u64,u64,u64)>>{
     if pos==0{return Err(err("ENOINDEX","This file has no subtitle index"));}
     let b=read_at(be,p,pos,64*1024*1024)?;
     let h=head(&b,0).ok_or_else(||err("EINVAL","Invalid Matroska cue index"))?;
@@ -89,7 +87,7 @@ fn cue_list(be:&Arc<dyn Backend>,p:&str,pos:u64,track:u64)->R<Vec<(u64,u64,u64)>
             if x.id==0xb7 {
                 let mut tr=0;let mut cl=0;let mut rel=0;
                 children(&b,x.data,x.end,|y|match y.id{0xf7=>tr=uint(&b,y),0xf1=>cl=uint(&b,y),0xf0=>rel=uint(&b,y),_=>{}});
-                positions.push((tr,cl,rel));
+                positions.push((tr,segment_start.saturating_add(cl),rel));
             }
         });
         for (tr,cl,rel) in positions {if tr==track{out.push((time,cl,rel));}}
@@ -116,14 +114,14 @@ fn block_at(be:&Arc<dyn Backend>,p:&str,cluster:u64,rel:u64,track:u64,scale:f64)
     Ok(Some(json!({"raw":raw})))
 }
 pub fn tracks(be:&Arc<dyn Backend>,p:&str)->R<Value>{
-    let (_,_,t)=info(be,p)?; Ok(json!({"tracks":t}))
+    let (_,_,_,t)=info(be,p)?; Ok(json!({"tracks":t}))
 }
 pub fn subs(be:&Arc<dyn Backend>,p:&str,track:u64,from:f64)->R<Vec<u8>>{
-    let (cues,scale,tracks)=info(be,p)?;
+    let (cues,segment_start,scale,tracks)=info(be,p)?;
     let tr=tracks.iter().find(|x|x["num"].as_u64()==Some(track)).ok_or_else(||err("ENOENT","No such subtitle track"))?;
     let codec=tr["codec"].as_str().unwrap_or("");
     if !codec.starts_with("S_TEXT/"){return Err(err("EINVAL",format!("Unsupported subtitle format {}",codec)));}
-    let list=cue_list(be,p,cues,track)?;
+    let list=cue_list(be,p,cues,segment_start,track)?;
     let mut out=String::new(); let factor=scale as f64/1_000_000.0;
     for (time,cluster,rel) in list {
         let cl=read_at(be,p,cluster,128)?;
@@ -139,10 +137,10 @@ pub fn subs(be:&Arc<dyn Backend>,p:&str,track:u64,from:f64)->R<Vec<u8>>{
             }
             let txt=txt.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
             if txt.trim().is_empty(){continue;}
-            let start=((ts as i64 + 0) as f64 + time as f64*0.0)*factor;
+            let start=time as f64*factor;
             if start+from < 0.0 {continue;}
             let end=start+4.0;
-            out.push_str(&format!("{{\"s\":{},\"e\":{},\"text\":{}}}\n",start as i64,(end*1000.0) as i64,json!(txt)));
+            out.push_str(&format!("{{\"s\":{},\"e\":{},\"text\":{}}}\n",(start*1000.0) as i64,(end*1000.0) as i64,json!(txt)));
         }
     }
     out.push_str("{\"done\":true}\n");
