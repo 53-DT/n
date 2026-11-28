@@ -106,7 +106,10 @@ fn info(be:&Arc<dyn Backend>,p:&str)->R<(u64,u64,u64,Vec<Value>)>{
     if tracks.is_empty(){return Err(err("EINVAL","No Matroska tracks found"));}
     Ok((cues,segment_start,scale,tracks))
 }
-fn cue_list(be:&Arc<dyn Backend>,p:&str,pos:u64,segment_start:u64,track:u64)->R<Vec<(u64,u64,u64)>>{
+#[derive(Clone, Copy)]
+struct Cue { time:u64, cluster:u64, rel:u64, duration:Option<u64> }
+
+fn cue_list(be:&Arc<dyn Backend>,p:&str,pos:u64,segment_start:u64,track:u64)->R<Vec<Cue>>{
     if pos==0{return Err(err("ENOINDEX","This file has no subtitle index"));}
     let b=read_at(be,p,pos,64*1024*1024)?;
     let h=head(&b,0).ok_or_else(||err("EINVAL","Invalid Matroska cue index"))?;
@@ -114,22 +117,33 @@ fn cue_list(be:&Arc<dyn Backend>,p:&str,pos:u64,segment_start:u64,track:u64)->R<
     let mut out=Vec::new();
     children(&b,h.data,h.end,|cp|{
         if cp.id!=0xbb{return;}
-        let mut time=0u64; let mut positions=Vec::new();
+        let mut time=0u64;
+        let mut positions=Vec::new();
         children(&b,cp.data,cp.end,|x|{
             if x.id==0xb3 {time=uint(&b,x);}
             if x.id==0xb7 {
-                let mut tr=0;let mut cl=0;let mut rel=0;
-                children(&b,x.data,x.end,|y|match y.id{0xf7=>tr=uint(&b,y),0xf1=>cl=uint(&b,y),0xf0=>rel=uint(&b,y),_=>{}});
-                positions.push((tr,segment_start.saturating_add(cl),rel));
+                let mut tr=0u64;let mut cl=0u64;let mut rel=None;let mut dur=None;
+                children(&b,x.data,x.end,|y|match y.id{
+                    0xf7=>tr=uint(&b,y),0xf1=>cl=uint(&b,y),0xf0=>rel=Some(uint(&b,y)),0xb2=>dur=Some(uint(&b,y)),_=>{}
+                });
+                positions.push((tr,cl,rel,dur));
             }
         });
-        for (tr,cl,rel) in positions {if tr==track{out.push((time,cl,rel));}}
+        for (tr,cl,rel,dur) in positions {
+            if tr==track {
+                if let Some(relative)=rel {
+                    out.push(Cue{time,cluster:segment_start.saturating_add(cl),rel:relative,duration:dur});
+                }
+            }
+        }
     });
     if out.is_empty(){return Err(err("ENOINDEX","No indexed subtitle blocks found for this track"));}
+    out.sort_by_key(|c|c.time);
     Ok(out)
 }
+
 #[derive(Clone)]
-struct SubtitleBlock { raw:String, rel_ms:i64, duration_ms:Option<i64> }
+struct SubtitleBlock { raw:String, start_ms:i64, duration_ms:Option<i64> }
 
 fn parse_block_payload(b:&[u8], h:H, track:u64, duration:Option<u64>)->Option<SubtitleBlock>{
     let d=h.data as usize;
@@ -137,45 +151,39 @@ fn parse_block_payload(b:&[u8], h:H, track:u64, duration:Option<u64>)->Option<Su
     if tn!=track || d+tl+3>h.end as usize{return None;}
     let tc=i16::from_be_bytes([b[d+tl],b[d+tl+1]]) as i64;
     let flags=b[d+tl+2];
-    // Laced subtitle text blocks are not valid for the formats handled here.
-    if flags&6!=0{return None;}
+    if flags&6!=0{return None;} // subtitle lacing is not supported
     let raw=String::from_utf8_lossy(&b[d+tl+3..h.end as usize]).to_string();
-    Some(SubtitleBlock{raw,rel_ms:tc,duration_ms:duration.map(|v|v as i64)})
+    Some(SubtitleBlock{raw,start_ms:tc,duration_ms:duration.map(|v|v as i64)})
 }
-fn blocks_in_cluster(b:&[u8], track:u64)->Vec<SubtitleBlock>{
-    let mut out=Vec::new();
-    let ch=match head(b,0){Some(h) if h.id==CLUSTER=>h,_=>return out};
-    let mut cluster_ts=0u64;
-    let mut elems=Vec::new();
-    children(b,ch.data,ch.end,|x|{
-        if x.id==0xe7{cluster_ts=uint(b,x);}
-        else if x.id==0xa3 {if let Some(block)=parse_block_payload(b,x,track,None){elems.push(block);}}
-        else if x.id==0xa0 {
-            let mut block=None;let mut duration=None;
-            children(b,x.data,x.end,|y|{
-                if y.id==0xa1{block=Some(y);}
-                else if y.id==0x9b{duration=Some(uint(b,y));}
-            });
-            if let Some(h)=block{if let Some(block)=parse_block_payload(b,h,track,duration){elems.push(block);}}
-        }
-    });
-    // Caller will add the Cluster timestamp and convert using the track time scale.
-    for block in elems {
-        out.push(SubtitleBlock{raw:block.raw,rel_ms:cluster_ts as i64 + block.rel_ms,duration_ms:block.duration_ms});
+
+// Mirror the original app's indexed extraction: CueRelativePosition points
+// directly to the indexed Block/SimpleBlock within Cluster data.
+fn block_at(be:&Arc<dyn Backend>,p:&str,cue:Cue,track:u64,scale:f64)->R<Option<SubtitleBlock>>{
+    let cluster_header=read_at(be,p,cue.cluster,64*1024)?;
+    let ch=head(&cluster_header,0).ok_or_else(||err("EINVAL","Invalid Matroska Cluster"))?;
+    if ch.id!=CLUSTER{return Err(err("EINVAL","Cue does not point to a Cluster"));}
+    let mut cluster_ts=None;
+    children(&cluster_header,ch.data,ch.end,|x|if x.id==0xe7{cluster_ts=Some(uint(&cluster_header,x));});
+    let block_pos=ch.data.saturating_add(cue.rel);
+    let block_data=read_at(be,p,block_pos,1024*1024)?;
+    let bh=head(&block_data,0).ok_or_else(||err("EINVAL","Invalid indexed subtitle block"))?;
+    let mut parsed=None;
+    let mut duration=cue.duration;
+    if bh.id==0xa3 {
+        parsed=parse_block_payload(&block_data,bh,track,None);
+    } else if bh.id==0xa0 {
+        children(&block_data,bh.data,bh.end,|x|{
+            if x.id==0xa1 {parsed=parse_block_payload(&block_data,x,track,duration);}
+            else if x.id==0x9b {duration=Some(uint(&block_data,x));}
+        });
+        if let Some(ref mut block)=parsed {block.duration_ms=duration.map(|d|d as i64);}
     }
-    out
-}
-fn block_at(be:&Arc<dyn Backend>,p:&str,cluster:u64,_rel:u64,track:u64,scale:f64)->R<Vec<SubtitleBlock>>{
-    // Read and parse all blocks in the indexed Cluster, not merely one cue block.
-    // Some files index clusters containing many subtitle events.
-    let b=read_at(be,p,cluster,16*1024*1024)?;
-    let mut blocks=blocks_in_cluster(&b,track);
-    // Convert EBML ticks to milliseconds; rel_ms currently stores ticks.
-    for block in blocks.iter_mut(){
-        block.rel_ms=(block.rel_ms as f64*scale*1000.0) as i64;
-        if let Some(d)=block.duration_ms {block.duration_ms=Some((d as f64*scale*1000.0) as i64);}
-    }
-    Ok(blocks)
+    let mut block=match parsed {Some(x)=>x,None=>return Ok(None)};
+    let k=scale/1_000_000.0;
+    let ticks=cluster_ts.map(|ts|ts as i64 + block.start_ms).unwrap_or(cue.time as i64);
+    block.start_ms=(ticks as f64*k*1000.0) as i64;
+    if let Some(d)=duration {block.duration_ms=Some((d as f64*k*1000.0) as i64);}
+    Ok(Some(block))
 }
 pub fn tracks(be:&Arc<dyn Backend>,p:&str)->R<Value>{
     let (_,_,_,t)=info(be,p)?; Ok(json!({"tracks":t}))
@@ -186,24 +194,27 @@ pub fn subs(be:&Arc<dyn Backend>,p:&str,track:u64,from:f64)->R<Vec<u8>>{
     let codec=tr["codec"].as_str().unwrap_or("");
     if !codec.starts_with("S_TEXT/"){return Err(err("EINVAL",format!("Unsupported subtitle format {}",codec)));}
     let list=cue_list(be,p,cues,segment_start,track)?;
-    let factor=scale as f64/1_000_000.0; // seconds per EBML tick
-    let mut seen=std::collections::HashSet::new();
     let mut out=String::new();
-    for (_cue_time,cluster,_rel) in list {
-        if !seen.insert(cluster){continue;}
-        for block in block_at(be,p,cluster,0,track,factor)? {
-            let start_ms=block.rel_ms;
-            if start_ms as f64/1000.0 < from-10.0 {continue;}
-            let mut txt=block.raw;
-            if codec.contains("ASS")||codec.contains("SSA"){
-                let parts:Vec<&str>=txt.splitn(9,',').collect(); if parts.len()==9{txt=parts[8].to_string();}
-                txt=txt.replace("\\N","\n").replace("\\n","\n").replace("\\h"," ").replace('{',"").replace('}',"");
-            }
-            let txt=txt.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
-            if txt.trim().is_empty(){continue;}
-            let end_ms=start_ms+block.duration_ms.unwrap_or(4000).max(1);
-            out.push_str(&format!("{{\"s\":{},\"e\":{},\"text\":{}}}\n",start_ms,end_ms,json!(txt)));
+    // Like the original app, prioritize cues at/after the playback position,
+    // then walk backwards through earlier cues for currently-active subtitles.
+    let threshold=((from.max(0.0)-10.0).max(0.0)*1_000_000.0/scale as f64) as u64;
+    let mut ordered:Vec<Cue>=list.iter().filter(|c|c.time>=threshold).cloned().collect();
+    let mut earlier:Vec<Cue>=list.iter().filter(|c|c.time<threshold).cloned().collect();
+    earlier.reverse(); ordered.extend(earlier);
+    for cue in ordered {
+        let block=match block_at(be,p,cue,track,scale)? {Some(b)=>b,None=>continue};
+        let start_ms=block.start_ms;
+        if start_ms as f64/1000.0 < from-10.0 {continue;}
+        let mut txt=block.raw;
+        if codec.contains("ASS")||codec.contains("SSA"){
+            let parts:Vec<&str>=txt.splitn(9,',').collect();
+            if parts.len()==9{txt=parts[8].to_string();}
+            txt=txt.replace("\\N","\n").replace("\\n","\n").replace("\\h"," ").replace('{',"").replace('}',"");
         }
+        txt=txt.replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;");
+        if txt.trim().is_empty(){continue;}
+        let end_ms=start_ms+block.duration_ms.unwrap_or(4000).max(1);
+        out.push_str(&format!("{{\"s\":{},\"e\":{},\"text\":{}}}\n",start_ms,end_ms,json!(txt)));
     }
     out.push_str("{\"done\":true}\n");
     Ok(out.into_bytes())
