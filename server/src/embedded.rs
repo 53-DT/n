@@ -52,14 +52,16 @@ fn info(be:&Arc<dyn Backend>,p:&str)->R<(u64,u64,u64,Vec<Value>)>{
     if e.id!=EBML{return Err(err("EINVAL","Not a Matroska file"));}
     let seg=head(&b,e.end as usize).ok_or_else(||err("EINVAL","Invalid Matroska segment"))?;
     if seg.id!=SEGMENT{return Err(err("EINVAL","Not a Matroska file"));}
-    let mut tracks=Vec::new(); let mut cues=0u64; let scale=1_000_000u64;
-    let mut pos=seg.data;
-    while pos+16 < b.len() as u64 {
-        let h=match head(&b,pos as usize){Some(x)=>x,None=>break};
-        if h.id==CLUSTER {break;}
-        if h.end==u64::MAX || h.end> b.len() as u64 {break;}
-        if h.id==TRACKS {
-            children(&b,h.data,h.end,|te|{
+    let segment_start=seg.data;
+    let mut tracks=Vec::new();
+    let mut cues=0u64;
+    let mut scale=1_000_000u64;
+
+    // SeekHead entries contain absolute-to-Segment offsets for Cues, which
+    // are commonly written after all Clusters near the end of the file.
+    children(&b,seg.data,(seg.end.min(b.len() as u64)),|top|{
+        if top.id==TRACKS {
+            children(&b,top.data,top.end,|te|{
                 if te.id!=TRACK_ENTRY{return;}
                 let mut n=0; let mut typ=0; let mut codec=String::new(); let mut lang="eng".to_string(); let mut name=String::new(); let mut default=false; let mut forced=false;
                 children(&b,te.data,te.end,|x|match x.id {
@@ -68,11 +70,41 @@ fn info(be:&Arc<dyn Backend>,p:&str)->R<(u64,u64,u64,Vec<Value>)>{
                 let sub=if codec.starts_with("S_TEXT/") {Some("text")} else if codec=="S_HDMV/PGS" {Some("pgs")} else {None};
                 tracks.push(json!({"num":n,"type":if typ==1{"video"}else if typ==2{"audio"}else if typ==17{"sub"}else{"other"},"codec":codec,"lang":lang,"name":name,"isDefault":default,"forced":forced,"sub":sub}));
             });
-        } else if h.id==CUES { cues=pos; }
-        pos=h.end;
+        } else if top.id==0x1549a966 {
+            children(&b,top.data,top.end,|x|if x.id==0x2ad7b1{scale=uint(&b,x)});
+        } else if top.id==CUES {
+            cues=top.data.saturating_sub(top.hdr);
+        } else if top.id==0x114d9b74 { // SeekHead
+            children(&b,top.data,top.end,|seek|{
+                if seek.id!=0x4dbb{return;}
+                let mut target=0u64; let mut offset=0u64;
+                children(&b,seek.data,seek.end,|x|{
+                    if x.id==0x53ab {
+                        let bytes=&b[x.data as usize..x.end as usize];
+                        for v in bytes {target=(target<<8)|(*v as u64);}
+                    } else if x.id==0x53ac {offset=uint(&b,x);}
+                });
+                if target==CUES && offset>0 {cues=segment_start.saturating_add(offset);}
+            });
+        }
+    });
+
+    // Some muxers omit SeekHead. In that case inspect a bounded tail window
+    // where the Cues element is normally stored; never read the whole movie.
+    if cues==0 && st.size>1024*1024 {
+        let tail_len=st.size.min(64*1024*1024);
+        let tail_start=st.size-tail_len;
+        let tail=read_at(be,p,tail_start,tail_len)?;
+        let mut at=0usize;
+        while at+8<tail.len() {
+            if let Some(h)=head(&tail,at) {
+                if h.id==CUES {cues=tail_start+at as u64;break;}
+                if h.end==u64::MAX || h.end as usize<=at || h.end as usize>tail.len(){at+=1;} else {at=h.end as usize;}
+            } else {at+=1;}
+        }
     }
     if tracks.is_empty(){return Err(err("EINVAL","No Matroska tracks found"));}
-    Ok((cues,seg.data,scale,tracks))
+    Ok((cues,segment_start,scale,tracks))
 }
 fn cue_list(be:&Arc<dyn Backend>,p:&str,pos:u64,segment_start:u64,track:u64)->R<Vec<(u64,u64,u64)>>{
     if pos==0{return Err(err("ENOINDEX","This file has no subtitle index"));}
