@@ -1,7 +1,7 @@
 'use strict';
-// webOS JS service shim (Node 8 compatible). webOS can only start JS services,
-// so this launcher starts the Rust binary (bin/netfiles-server), reads
-// {"port","token"} from its first stdout line and answers the app's Luna calls.
+// webOS 4 / Node 0.12-compatible service shim.
+// webOS starts this JavaScript service; it launches the Rust HTTP server and
+// reads {"port","token"} from the server's first stdout line.
 var Service = require('webos-service');
 var cp = require('child_process');
 var fs = require('fs');
@@ -17,7 +17,8 @@ var child = null, info = null, starting = null, subs = 0, idleTimer = null;
 function prepare(dir) {
   var target = path.join(dir, BIN_NAME);
   if (dir !== BIN_DIR) {
-    fs.copyFileSync(path.join(BIN_DIR, BIN_NAME), target);
+    // fs.copyFileSync does not exist in the TV's Node 0.12 runtime.
+    fs.writeFileSync(target, fs.readFileSync(path.join(BIN_DIR, BIN_NAME)));
   }
   fs.chmodSync(target, 493); // 0755
   return target;
@@ -38,7 +39,7 @@ function spawnAt(bin, token) {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      try { p.kill(); } catch (x) { /* gone */ }
+      try { if (p) p.kill(); } catch (x) { /* gone */ }
       reject(e);
     }
     try {
@@ -57,6 +58,7 @@ function spawnAt(bin, token) {
       if (i < 0) return;
       try {
         var j = JSON.parse(buf.slice(0, i));
+        if (!j || !j.port || !j.token) throw new Error('invalid server startup response');
         done = true;
         clearTimeout(timer);
         resolve({ proc: p, port: j.port, token: j.token });
@@ -68,20 +70,31 @@ function spawnAt(bin, token) {
 function ensure() {
   if (info) return Promise.resolve(info);
   if (!starting) {
-    starting = (async function () {
-      var token = crypto.randomBytes(16).toString('hex');
-      var dirs = [BIN_DIR, '/media/developer/temp', os.tmpdir()];
-      var last = null;
-      for (var i = 0; i < dirs.length; i++) {
-        try {
-          var r = await spawnAt(prepare(dirs[i]), token);
-          child = r.proc;
-          info = { port: r.port, token: r.token };
-          return info;
-        } catch (e) { last = e; log('start failed in ' + dirs[i] + ': ' + (e && e.message)); }
+    var token = crypto.randomBytes(16).toString('hex');
+    var dirs = [BIN_DIR, '/media/developer/temp', os.tmpdir()];
+
+    function attempt(index, lastError) {
+      if (index >= dirs.length) {
+        return Promise.reject(lastError || new Error('cannot start netfiles-server'));
       }
-      throw last || new Error('cannot start netfiles-server');
-    })();
+      var bin;
+      try {
+        bin = prepare(dirs[index]);
+      } catch (copyError) {
+        log('prepare failed in ' + dirs[index] + ': ' + (copyError && copyError.message));
+        return attempt(index + 1, copyError);
+      }
+      return spawnAt(bin, token).then(function (r) {
+        child = r.proc;
+        info = { port: r.port, token: r.token };
+        return info;
+      }, function (e) {
+        log('start failed in ' + dirs[index] + ': ' + (e && e.message));
+        return attempt(index + 1, e);
+      });
+    }
+
+    starting = attempt(0, null);
     var clear = function () { starting = null; };
     starting.then(clear, clear);
   }
@@ -90,7 +103,8 @@ function ensure() {
 
 function killChild() {
   if (child) { try { child.kill(); } catch (e) { /* gone */ } }
-  child = null; info = null;
+  child = null;
+  info = null;
 }
 
 service.register('start', function (msg) {
@@ -116,6 +130,6 @@ keep.on('cancel', function () {
 process.on('exit', killChild);
 process.on('SIGTERM', function () { killChild(); process.exit(0); });
 process.on('SIGINT', function () { killChild(); process.exit(0); });
-
 process.on('uncaughtException', function (e) { log('uncaught: ' + (e && e.stack)); });
+
 log('service loaded');
