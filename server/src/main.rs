@@ -2,6 +2,7 @@ mod app;
 mod backend;
 mod backends;
 mod discover;
+mod embedded;
 mod http;
 mod httpc;
 mod jobs;
